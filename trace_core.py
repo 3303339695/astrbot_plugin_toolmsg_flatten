@@ -607,9 +607,20 @@ def _trim_day(day: str) -> None:
     logger.info("[抓包] %s 的记录超过 %d 条，只保留最新的 %d 条", day, keep, keep)
 
 
-def _extract_response(result: Any) -> tuple[Any, str, list[dict[str, Any]]]:
-    """从接口库的返回里取出文本、模型名和工具调用。"""
-    text, model, calls = "", "", []
+def _reasoning_of(payload: Any) -> str:
+    """从一帧/一条消息里取思考链。各家字段名不一样，挨个试。"""
+    for key in ("reasoning_content", "reasoning", "thinking"):
+        value = _field(payload, key)
+        if value:
+            text = _content_text(value) if not isinstance(value, str) else value
+            if text:
+                return text
+    return ""
+
+
+def _extract_response(result: Any) -> tuple[Any, str, list[dict[str, Any]], str]:
+    """从接口库的返回里取出文本、模型名、工具调用和思考链。"""
+    text, model, calls, reasoning = "", "", [], ""
     try:
         model = str(_field(result, "model") or "")
         choices = _field(result, "choices") or []
@@ -617,6 +628,7 @@ def _extract_response(result: Any) -> tuple[Any, str, list[dict[str, Any]]]:
             message = _field(choices[0], "message")
             if message is not None:
                 text = _field(message, "content")
+                reasoning = _reasoning_of(message)
                 for order, call in enumerate(_field(message, "tool_calls") or []):
                     try:
                         calls.append(_normalize_response_tool_call(call, order))
@@ -624,7 +636,7 @@ def _extract_response(result: Any) -> tuple[Any, str, list[dict[str, Any]]]:
                         logger.debug("[抓包] 读取响应工具调用失败：%s", exc)
     except Exception as exc:
         logger.debug("[抓包] 读取响应失败：%s", exc)
-    return text, model, calls
+    return text, model, calls, reasoning
 
 
 def _finish_record(
@@ -633,6 +645,7 @@ def _finish_record(
     model: str,
     calls: list[dict[str, Any]],
     usage: dict[str, Any] | None,
+    reasoning: str = "",
 ) -> None:
     """把回答和用量补齐，然后落盘 + 打一行控制台。"""
     try:
@@ -645,11 +658,13 @@ def _finish_record(
             "duration_ms": max(0, round((time.time() - datetime.fromisoformat(snapshot["time"]).timestamp()) * 1000)),
             "response_model": model,
             "response_text": text,
+            "response_reasoning": reasoning,
             "response_tool_calls": normalized_calls,
             # 旧记录/旧页面使用这个键；它仍然只保存模型本发的调用。
             "tool_calls": normalized_calls,
             "response_raw": {
                 "content": text,
+                "reasoning_content": reasoning,
                 "tool_calls": normalized_calls,
             },
         })
@@ -701,6 +716,7 @@ class _UsageStream:
         self._usage: dict[str, Any] = {}
         self._calls: dict[int, dict[str, Any]] = {}
         self._content: str | None = None
+        self._reasoning = ""
         self._model = ""
         self._done = False
 
@@ -735,6 +751,10 @@ class _UsageStream:
             if not choices:
                 return
             delta = _field(choices[0], "delta")
+            # 思考链：流式里是一小段一小段吐的，攒起来
+            piece = _reasoning_of(delta)
+            if piece:
+                self._reasoning += piece
             content = _field(delta, "content")
             if content is not None:
                 self._content = (self._content or "") + _content_text(content)
@@ -761,7 +781,7 @@ class _UsageStream:
         self._done = True
         try:
             calls = [self._calls[index] for index in sorted(self._calls)]
-            _finish_record(self._snapshot, self._content, self._model, calls, self._usage)
+            _finish_record(self._snapshot, self._content, self._model, calls, self._usage, self._reasoning)
         except Exception as exc:  # noqa: BLE001
             logger.warning("[抓包] 落盘失败：%s", exc)
 
@@ -830,8 +850,8 @@ def _attach_stream_usage(result: Any, snapshot: dict[str, Any]) -> Any:
             return _UsageStream(result, snapshot)
     except Exception:
         pass
-    text, model, calls = _extract_response(result)
-    _finish_record(snapshot, text, model, calls, extract_usage(result))
+    text, model, calls, reasoning = _extract_response(result)
+    _finish_record(snapshot, text, model, calls, extract_usage(result), reasoning)
     return result
 
 
@@ -1286,8 +1306,8 @@ def install(
                     # 流式：用量在最后一帧，得等调用方读完才知道，交给壳去收尾
                     result = _attach_stream_usage(result, snapshot)
                 else:
-                    text, model, calls = _extract_response(result)
-                    _finish_record(snapshot, text, model, calls, extract_usage(result))
+                    text, model, calls, reasoning = _extract_response(result)
+                    _finish_record(snapshot, text, model, calls, extract_usage(result), reasoning)
             except Exception as exc:
                 logger.warning("[抓包] 落盘失败：%s", exc)
 

@@ -810,6 +810,8 @@ function renderReply(parent, entry) {
   const raw = entry.response_raw && typeof entry.response_raw === "object" ? entry.response_raw : {};
   const content = entry.response_text ?? raw.content;
   const calls = entry.response_tool_calls ?? raw.tool_calls ?? entry.tool_calls;
+  // 这一发的思考链：排在正文前面，默认收起
+  appendThinking(parent, entry.response_reasoning ?? raw.reasoning_content);
   const hasBody = appendBody(parent, content);
   appendCalls(parent, calls);
   if (!hasBody && (!Array.isArray(calls) || !calls.length)) {
@@ -873,6 +875,21 @@ function appendBodyColored(parent, value, injections) {
   return true;
 }
 
+function appendThinking(parent, value) {
+  const text = value == null ? "" : String(value).trim();
+  if (!text) return false;
+  const box = document.createElement("details");
+  box.className = "thinking-block";
+  const head = document.createElement("summary");
+  head.textContent = `思考过程 · ${Array.from(text).length} 字`;
+  const body = document.createElement("div");
+  body.className = "thinking-body";
+  body.textContent = text;
+  box.append(head, body);
+  parent.appendChild(box);
+  return true;
+}
+
 function renderMessages(parent, messages, injections) {
   parent.replaceChildren();
   messages.forEach((message, index) => {
@@ -895,6 +912,10 @@ function renderMessages(parent, messages, injections) {
       box.appendChild(label);
       appendFolded(box, message.content == null ? "" : formatContent(message.content), 300);
     } else {
+      // 助手过去的思考链：排在正文前面，默认收起
+      if (message && message.role === "assistant") {
+        appendThinking(box, message.reasoning_content);
+      }
       const hasBody = appendBodyColored(box, message && message.content, injections);
       const calls = message && message.tool_calls;
       appendCalls(box, calls);

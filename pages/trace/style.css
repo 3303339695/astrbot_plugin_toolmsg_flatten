@@ -339,6 +339,45 @@ h1 {
   margin-top: 10px;
 }
 
+/* 思考链：跟"其他请求参数"同一种折叠样式，默认收起 */
+.thinking-block {
+  margin: 6px 0 8px;
+  border-left: 2px solid var(--line-strong);
+  padding-left: 10px;
+}
+
+.thinking-block > summary {
+  cursor: pointer;
+  user-select: none;
+  color: var(--muted);
+  font-size: 12px;
+  list-style: none;
+}
+
+.thinking-block > summary::-webkit-details-marker {
+  display: none;
+}
+
+.thinking-block > summary::before {
+  content: "▸ ";
+}
+
+.thinking-block[open] > summary::before {
+  content: "▾ ";
+}
+
+.thinking-body {
+  margin-top: 6px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 /* 抓包文件：右上角的小悬浮窗 */
 .files-popover {
   position: fixed;
