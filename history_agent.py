@@ -89,6 +89,13 @@ NEW_PARAMS = {
             "type": "string",
             "description": "可选。只关心某个人说过的话时，填他的名字或编号。",
         },
+        "keyword": {
+            "type": "string",
+            "description": (
+                "可选。要原样出现的那几个字，大小写不敏感。"
+                "找特定词（型号、网址、人名里的怪字）时比只描述目的更准。"
+            ),
+        },
         "scope": {
             "type": "string",
             "description": (
@@ -102,7 +109,8 @@ NEW_PARAMS = {
 
 NEW_DESC = (
     "Search persisted group chat history by goal and approximate time range. "
-    "Set sender to look only at what one specific person said. "
+    "Set sender to look only at what one specific person said, and keyword to require "
+    "a literal substring. "
     "A helper model translates the time range into exact bounds, pages through the "
     "matching messages and returns a summarized finding instead of raw messages. "
     "Supports cross-group search when scope is set. "
@@ -613,7 +621,15 @@ def _rows_text(rows: list[dict]) -> str:
 # ---------------------------------------------------------------- 主流程
 
 
-async def _run_helper(context, self_tool, goal: str, time_range: str, sender: str, scope: str) -> str:
+async def _run_helper(
+    context,
+    self_tool,
+    goal: str,
+    time_range: str,
+    sender: str,
+    scope: str,
+    keyword: str = "",
+) -> str:
     """翻译时间 → 取数 → 分块整理 → 交回摘要。"""
     event = context.context.event
     plugin_ctx = context.context.context
@@ -650,7 +666,7 @@ async def _run_helper(context, self_tool, goal: str, time_range: str, sender: st
         targets = [umo]
 
     # 3) 当前查询条件。助手可以中途要求改，所以它是个会变的字典。
-    cond = {"sender": sender, "keyword": "", "start": start, "end": end}
+    cond = {"sender": sender, "keyword": keyword, "start": start, "end": end}
 
     batch = max(1, min(50, int(SETTINGS.get("batch") or DEFAULT_BATCH)))
     max_rounds = max(1, min(12, int(SETTINGS.get("max_rounds") or DEFAULT_MAX_ROUNDS)))
@@ -793,6 +809,7 @@ async def _guarded_call(self, context, **kwargs):
             str(kwargs.get("time_range") or "").strip(),
             str(kwargs.get("sender") or "").strip(),
             str(kwargs.get("scope") or "").strip(),
+            str(kwargs.get("keyword") or "").strip(),
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning("[会话历史接管] 出错，退回原版查一批：%s", exc)
@@ -800,6 +817,8 @@ async def _guarded_call(self, context, **kwargs):
             fallback = {"limit": 20}
             if kwargs.get("sender"):
                 fallback["sender"] = kwargs["sender"]
+            if kwargs.get("keyword"):
+                fallback["keyword"] = kwargs["keyword"]
             return await original(self, context, **fallback)
         except Exception as exc2:  # noqa: BLE001
             logger.error("[会话历史接管] 退回原版也失败了：%s", exc2)
