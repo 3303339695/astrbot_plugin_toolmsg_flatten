@@ -102,6 +102,7 @@ NEW_PARAMS = {
 
 NEW_DESC = (
     "Search persisted group chat history by goal and approximate time range. "
+    "Set sender to look only at what one specific person said. "
     "A helper model translates the time range into exact bounds, pages through the "
     "matching messages and returns a summarized finding instead of raw messages. "
     "Supports cross-group search when scope is set. "
