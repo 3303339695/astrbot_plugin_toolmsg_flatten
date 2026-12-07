@@ -225,6 +225,12 @@ async def maybe_inject(provider: Any, kwargs: dict) -> None:
         image_urls = kwargs.get("image_urls")
         if not image_urls:
             return
+        # 主对话请求一定带 contexts（整段会话），转述请求从来不传。
+        # 这一条把「主模型恰好和转述模型是同一个服务商」那种极端情况挡在外面，
+        # 比只比对服务商 id 硬得多。本体的三处转述都不传 contexts：
+        # 主对话发图（astr_main_agent）、引用图片（同文件）、群聊上下文（group_chat_context）。
+        if kwargs.get("contexts"):
+            return
         # 已经带过了（视觉桥接或引用图片那条路先动的手）
         if MARK in prompt:
             return
