@@ -48,15 +48,6 @@ CAPTION_MAX_CHARS = 500
 # 把整段对话塞给它——这段文本只用来告诉它"该往哪儿看"，不是让它总结对话。
 CONTEXT_MAX_CHARS = 200
 
-# 语境拼接模板。刻意写得很短：它只是给转述模型一个"看哪儿"的提示，
-# 不是让它在描述里复述这段话。
-CONTEXT_TEMPLATE = (
-    "这张图是在下面这句话的语境里发出来的：\n"
-    "{context}\n"
-    "请结合这句话，重点描述它关心的部分；如果话里问的东西在图中看不到，"
-    "也要说明没看到。"
-)
-
 _STATE = {"installed": False, "tool": None, "orig_call": None}
 
 # 运行时设置，install 时由主模块写进来
@@ -95,10 +86,15 @@ async def _context_hint(context) -> str:
 
 
 def _build_prompt(base: str, hint: str) -> str:
-    """把语境并进提示词。没有语境就原样返回。"""
+    """把语境并进提示词。写法统一走 vision_context，跟本体风格一致。"""
     if not hint:
         return base
-    return base + "\n\n" + CONTEXT_TEMPLATE.format(context=hint)
+    try:
+        from . import vision_context
+
+        return vision_context.wrap_prompt(base, hint)
+    except Exception:  # noqa: BLE001
+        return base
 
 
 def _main_sees_images(context) -> bool:

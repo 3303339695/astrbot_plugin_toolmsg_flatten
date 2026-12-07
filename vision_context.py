@@ -27,12 +27,31 @@ UPSTREAM_COUNT = 3
 # 每条消息最多留多少字，防止一条长文就把预算吃光
 PER_MESSAGE_CHARS = 80
 
+# 语境提示词的写法刻意跟本体保持一致：包在 system_notice 里、英文、指令式。
+# 这样转述模型收到的是一段"系统说明"，而不是插件额外塞的东西。
+CONTEXT_NOTICE = (
+    "\n<system_notice>\n"
+    "The image was sent in the following conversation context:\n"
+    "{context}\n"
+    "Focus the description on what this context is about. "
+    "If the subject it refers to is not visible, state that plainly "
+    "instead of guessing.\n"
+    "</system_notice>"
+)
+
 _STATE: dict[str, Any] = {"budget": 200, "enabled": True}
 
 
 def configure(budget: int, enabled: bool = True) -> None:
     _STATE["budget"] = max(0, int(budget or 0))
     _STATE["enabled"] = bool(enabled)
+
+
+def wrap_prompt(base: str, hint: str) -> str:
+    """把语境并进提示词，写法跟本体的 system_notice 一致。"""
+    if not hint:
+        return base
+    return base + CONTEXT_NOTICE.format(context=hint)
 
 
 def _clip(text: str, limit: int) -> str:
@@ -67,8 +86,8 @@ def _quoted_text(event: Any) -> str:
 
 
 def _row_text(row: Any) -> str:
-    """把库里的一行拼成"谁说了什么"。"""
-    who = str(getattr(row, "sender_name", "") or "").strip() or "某人"
+    """把库里的一行拼成"[谁]: 说了什么"，跟本体群聊上下文一个写法。"""
+    who = str(getattr(row, "sender_name", "") or "").strip() or "unknown"
     content = getattr(row, "content", None)
     pieces = []
     if isinstance(content, list):
@@ -86,7 +105,7 @@ def _row_text(row: Any) -> str:
     body = " ".join(pieces).strip()
     if not body:
         return ""
-    return f"{who}：{_clip(body, PER_MESSAGE_CHARS)}"
+    return f"[{who}]: {_clip(body, PER_MESSAGE_CHARS)}"
 
 
 async def _upstream_texts(event: Any, plugin_ctx: Any) -> list[str]:
@@ -151,18 +170,30 @@ async def build(event: Any, plugin_ctx: Any) -> str:
 
     quoted = _quoted_text(event)
     if quoted:
-        pieces.append("被引用的消息：" + quoted)
+        who = ""
+        try:
+            from astrbot.core.message.components import Reply
+
+            for component in event.message_obj.message or []:
+                if isinstance(component, Reply):
+                    who = str(getattr(component, "sender_nickname", "") or "").strip()
+                    break
+        except Exception:  # noqa: BLE001
+            pass
+        pieces.append(
+            "Quoted message" + (f" [{who}]" if who else "") + ": " + quoted
+        )
 
     upstream = await _upstream_texts(event, plugin_ctx)
     if upstream:
-        pieces.append("之前几句：" + " / ".join(upstream))
+        pieces.append("Earlier messages:\n" + "\n".join(upstream))
 
     try:
         current = str(getattr(event, "message_str", "") or "").strip()
     except Exception:  # noqa: BLE001
         current = ""
     if current:
-        pieces.append("这句话：" + _clip(current, PER_MESSAGE_CHARS))
+        pieces.append("Current message: " + _clip(current, PER_MESSAGE_CHARS))
 
     if not pieces:
         return ""

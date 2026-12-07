@@ -22,14 +22,6 @@ _STATE: dict[str, Any] = {
     "context_chars": 200,
 }
 
-# 带语境的说明。跟主路径的写法保持一致：先说这是哪句话的语境，再说该看哪儿。
-CONTEXT_TEMPLATE = (
-    "这张图是在下面这句话的语境里被引用的：\n"
-    "{context}\n"
-    "请结合这句话，重点描述它关心的部分；如果话里问的东西在图中看不到，"
-    "也要说明没看到。"
-)
-
 
 async def _hint(event: Any, plugin_ctx: Any = None) -> str:
     """拼出语境：被引用的那条 + 之前几句 + 用户这一句，总长压在预算以内。"""
@@ -56,10 +48,32 @@ async def _hint(event: Any, plugin_ctx: Any = None) -> str:
     return text
 
 
+def _configured_prompt(plugin_ctx: Any, event: Any) -> str:
+    """取本体配置里那个图片描述提示词。
+
+    引用图片这条路的提示词是写死在代码里的，跟其他三条路不统一。
+    这里把它接回配置：只要配置里填了，就用配置的，让四条路口径一致。
+    """
+    try:
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
+        cfg = plugin_ctx.get_config(umo=umo) or {}
+        pset = cfg.get("provider_settings", {}) or {}
+        return str(pset.get("image_caption_prompt") or "").strip()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("[引用图片语境] 读配置里的提示词失败：%s", exc)
+        return ""
+
+
 def _build_caption_prompt(base: str, hint: str) -> str:
+    """把语境并进提示词。写法统一走 vision_context，跟本体风格一致。"""
     if not hint:
         return base
-    return base + "\n\n" + CONTEXT_TEMPLATE.format(context=hint)
+    try:
+        from . import vision_context
+
+        return vision_context.wrap_prompt(base, hint)
+    except Exception:  # noqa: BLE001
+        return base
 
 
 def _install_patch() -> bool:
@@ -83,7 +97,13 @@ def _install_patch() -> bool:
         调完立刻还原。这样原函数内部一行都不用复制。
         """
         hint = await _hint(event, plugin_context)
-        if not hint:
+        configured = _configured_prompt(plugin_context, event)
+
+        def _base_prompt(original: str) -> str:
+            """优先用配置里的提示词，让这条路跟其他三条口径一致。"""
+            return configured or original
+
+        if not hint and not configured:
             return await original(
                 event, req, img_cap_prov_id, plugin_context, *args, **kwargs
             )
@@ -99,7 +119,8 @@ def _install_patch() -> bool:
                 async def text_chat_with_hint(*a, **kw):
                     prompt = kw.get("prompt")
                     if isinstance(prompt, str) and prompt.strip():
-                        kw["prompt"] = _build_caption_prompt(prompt, hint)
+                        base = _base_prompt(prompt)
+                        kw["prompt"] = _build_caption_prompt(base, hint)
                     return await real(*a, **kw)
 
                 provider.text_chat = text_chat_with_hint
