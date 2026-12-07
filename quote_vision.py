@@ -31,11 +31,20 @@ CONTEXT_TEMPLATE = (
 )
 
 
-def _hint(event: Any) -> str:
-    """取当前这条消息的文本，截到预算以内。"""
+async def _hint(event: Any, plugin_ctx: Any = None) -> str:
+    """拼出语境：被引用的那条 + 之前几句 + 用户这一句，总长压在预算以内。"""
     limit = int(_STATE.get("context_chars") or 0)
     if limit <= 0:
         return ""
+    try:
+        from . import vision_context
+
+        built = await vision_context.build(event, plugin_ctx)
+        if built:
+            return built
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("[引用图片语境] 拼上下文失败，退回本条消息：%s", exc)
+
     try:
         text = str(getattr(event, "message_str", "") or "").strip()
     except Exception:  # noqa: BLE001
@@ -73,7 +82,7 @@ def _install_patch() -> bool:
         做法：临时给"转述模型"包一层，让它在被调用时换成带语境的提示词，
         调完立刻还原。这样原函数内部一行都不用复制。
         """
-        hint = _hint(event)
+        hint = await _hint(event, plugin_context)
         if not hint:
             return await original(
                 event, req, img_cap_prov_id, plugin_context, *args, **kwargs

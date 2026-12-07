@@ -121,6 +121,7 @@ from . import (
     search_digest,
     trace_core,
     vision_bridge,
+    vision_context,
 )
 from .flatten_core import (
     DEFAULT_RESULT_MAX_CHARS,
@@ -702,7 +703,7 @@ def _install_send_patch() -> bool:
     PLUGIN_NAME,
     "3303339695",
     "在请求发出前动手术：搜索只掏摘要、会话历史交给助手模型整理、看不了图的模型借图片转述、请求体检、提示词来源追踪、抓包排障",
-    "5.5.0",
+    "5.6.0",
 )
 class ToolMessageFlattenPlugin(Star):
     """只在发请求那一刻动手：换掉工具回传，别的都不碰。"""
@@ -766,6 +767,8 @@ class ToolMessageFlattenPlugin(Star):
         _PLUGIN_CTX = context
         _VISION_WANTED = _config_flag(config, "vision_bridge", True)
         _VISION_CONTEXT_CHARS = _chars("vision_context_chars", 200, 0, 2000)
+        # 拼语境的那个模块要知道预算，两条转述路共用
+        vision_context.configure(_VISION_CONTEXT_CHARS, _VISION_WANTED)
         vision_state = vision_bridge.install(
             context, _VISION_WANTED, _VISION_CONTEXT_CHARS
         )

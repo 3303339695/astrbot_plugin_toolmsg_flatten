@@ -63,16 +63,26 @@ _STATE = {"installed": False, "tool": None, "orig_call": None}
 SETTINGS = {"context_chars": CONTEXT_MAX_CHARS}
 
 
-def _context_hint(context) -> str:
-    """取当前这条消息的文本，当作"该往哪儿看"的提示。
+async def _context_hint(context) -> str:
+    """拼出"该往哪儿看"的语境。
 
-    拿不到请求对象里的历史消息，但当前这条消息本身已经带着用户说的话，
-    有引用的话连被引用的内容也在里面（本体拼成 [引用消息(...)]）。
-    对"看一眼图"这个用途来说，这就够了。
+    优先用数据库里的真实上下文：被引用的那条 + 之前几句 + 用户这一句，
+    总长压在一个预算以内。取不到就退回当前这条消息的文本。
     """
     limit = int(SETTINGS.get("context_chars") or 0)
     if limit <= 0:
         return ""
+    try:
+        from . import vision_context
+
+        event = context.context.event
+        plugin_ctx = context.context.context
+        built = await vision_context.build(event, plugin_ctx)
+        if built:
+            return built
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("[视觉桥接] 拼上下文失败，退回本条消息：%s", exc)
+
     try:
         text = str(context.context.event.message_str or "").strip()
     except Exception:  # noqa: BLE001
@@ -169,7 +179,7 @@ async def _to_text(context, result):
         logger.info("[视觉桥接] 没配图片转述模型，原样放行")
         return result
 
-    hint = _context_hint(context)
+    hint = await _context_hint(context)
     prompt = _build_prompt(prompt, hint)
     if hint:
         logger.debug("[视觉桥接] 已带上语境 %d 字", len(hint))
