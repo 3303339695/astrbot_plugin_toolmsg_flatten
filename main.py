@@ -117,6 +117,7 @@ from . import (
     history_agent,
     no_cut,
     prompt_source,
+    quote_vision,
     search_digest,
     trace_core,
     vision_bridge,
@@ -701,7 +702,7 @@ def _install_send_patch() -> bool:
     PLUGIN_NAME,
     "3303339695",
     "在请求发出前动手术：搜索只掏摘要、会话历史交给助手模型整理、看不了图的模型借图片转述、请求体检、提示词来源追踪、抓包排障",
-    "5.4.0",
+    "5.5.0",
 )
 class ToolMessageFlattenPlugin(Star):
     """只在发请求那一刻动手：换掉工具回传，别的都不碰。"""
@@ -768,6 +769,15 @@ class ToolMessageFlattenPlugin(Star):
         vision_state = vision_bridge.install(
             context, _VISION_WANTED, _VISION_CONTEXT_CHARS
         )
+        # 引用消息里的图片转述走的是本体另一条路，单独接管
+        try:
+            quote_state = quote_vision.install(
+                _VISION_WANTED and _VISION_CONTEXT_CHARS > 0,
+                _VISION_CONTEXT_CHARS,
+            )
+        except Exception as exc:  # noqa: BLE001
+            quote_state = "没装上（%s）" % exc
+            logger.warning("[工具行为改写] 引用图片语境没装上：%s", exc)
 
         try:
             source_state = prompt_source.install()
@@ -806,7 +816,7 @@ class ToolMessageFlattenPlugin(Star):
         logger.info(
             "[工具行为改写] 已加载：启用=%s，适用服务商=%s，工具最多来回 %d 轮，"
             "启动时已包装 %d 个方法，执行器挂钩=%s，报错补全=%s，抓包=%s；"
-            "联网搜索摘要=%s，会话历史接管=%s，视觉桥接=%s，来源追踪=%s，不裁剪=%s，示例隔离=%s，未来任务=%s",
+            "联网搜索摘要=%s，会话历史接管=%s，视觉桥接=%s，引用图片语境=%s，来源追踪=%s，不裁剪=%s，示例隔离=%s，未来任务=%s",
             SETTINGS.enable,
             SETTINGS.keywords,
             SETTINGS.max_rounds,
@@ -821,6 +831,7 @@ class ToolMessageFlattenPlugin(Star):
             digest_state,
             history_state,
             vision_state,
+            quote_state,
             source_state,
             _no_cut_text(no_cut_status),
             "开启" if examples_core.SETTINGS.keep_examples else "关闭",
