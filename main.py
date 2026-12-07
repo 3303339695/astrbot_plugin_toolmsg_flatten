@@ -163,6 +163,8 @@ SETTINGS = _Settings()
 _PLUGIN_CTX = None
 _VISION_WANTED = True
 _VISION_TRIED = False
+# 交给转述模型的语境最多多少字，0 表示不给语境
+_VISION_CONTEXT_CHARS = 200
 
 
 def _limit_prompt() -> str:
@@ -357,7 +359,7 @@ def _ensure_vision_bridge() -> None:
         _VISION_TRIED = True
         return
     try:
-        state = vision_bridge.install(_PLUGIN_CTX, True)
+        state = vision_bridge.install(_PLUGIN_CTX, True, _VISION_CONTEXT_CHARS)
     except Exception as exc:  # noqa: BLE001
         logger.warning("[工具行为改写] 视觉桥接补装失败：%s", exc)
         _VISION_TRIED = True
@@ -699,7 +701,7 @@ def _install_send_patch() -> bool:
     PLUGIN_NAME,
     "3303339695",
     "在请求发出前动手术：搜索只掏摘要、会话历史交给助手模型整理、看不了图的模型借图片转述、请求体检、提示词来源追踪、抓包排障",
-    "5.3.1",
+    "5.4.0",
 )
 class ToolMessageFlattenPlugin(Star):
     """只在发请求那一刻动手：换掉工具回传，别的都不碰。"""
@@ -759,10 +761,13 @@ class ToolMessageFlattenPlugin(Star):
 
         # 视觉桥接：得等视觉回溯把工具注册进来才找得到，加载顺序不一定，
         # 所以先把入口记下，第一次请求时再补一次（见 _ensure_vision_bridge）。
-        global _PLUGIN_CTX, _VISION_WANTED
+        global _PLUGIN_CTX, _VISION_WANTED, _VISION_CONTEXT_CHARS
         _PLUGIN_CTX = context
         _VISION_WANTED = _config_flag(config, "vision_bridge", True)
-        vision_state = vision_bridge.install(context, _VISION_WANTED)
+        _VISION_CONTEXT_CHARS = _chars("vision_context_chars", 200, 0, 2000)
+        vision_state = vision_bridge.install(
+            context, _VISION_WANTED, _VISION_CONTEXT_CHARS
+        )
 
         try:
             source_state = prompt_source.install()

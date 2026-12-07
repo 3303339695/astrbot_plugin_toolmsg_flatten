@@ -44,7 +44,51 @@ DEFAULT_PROMPT = (
 # 转述结果的长度兜底，防止描述写成长篇塞爆上下文
 CAPTION_MAX_CHARS = 500
 
+# 交给转述模型的"语境"最多留多少字。太少它抓不住重点，太多又变成
+# 把整段对话塞给它——这段文本只用来告诉它"该往哪儿看"，不是让它总结对话。
+CONTEXT_MAX_CHARS = 200
+
+# 语境拼接模板。刻意写得很短：它只是给转述模型一个"看哪儿"的提示，
+# 不是让它在描述里复述这段话。
+CONTEXT_TEMPLATE = (
+    "这张图是在下面这句话的语境里发出来的：\n"
+    "{context}\n"
+    "请结合这句话，重点描述它关心的部分；如果话里问的东西在图中看不到，"
+    "也要说明没看到。"
+)
+
 _STATE = {"installed": False, "tool": None, "orig_call": None}
+
+# 运行时设置，install 时由主模块写进来
+SETTINGS = {"context_chars": CONTEXT_MAX_CHARS}
+
+
+def _context_hint(context) -> str:
+    """取当前这条消息的文本，当作"该往哪儿看"的提示。
+
+    拿不到请求对象里的历史消息，但当前这条消息本身已经带着用户说的话，
+    有引用的话连被引用的内容也在里面（本体拼成 [引用消息(...)]）。
+    对"看一眼图"这个用途来说，这就够了。
+    """
+    limit = int(SETTINGS.get("context_chars") or 0)
+    if limit <= 0:
+        return ""
+    try:
+        text = str(context.context.event.message_str or "").strip()
+    except Exception:  # noqa: BLE001
+        return ""
+    if not text:
+        return ""
+    if len(text) > limit:
+        text = text[:limit].rstrip() + "……"
+    return text
+
+
+def _build_prompt(base: str, hint: str) -> str:
+    """把语境并进提示词。没有语境就原样返回。"""
+    if not hint:
+        return base
+    return base + "\n\n" + CONTEXT_TEMPLATE.format(context=hint)
 
 
 def _main_sees_images(context) -> bool:
@@ -125,6 +169,11 @@ async def _to_text(context, result):
         logger.info("[视觉桥接] 没配图片转述模型，原样放行")
         return result
 
+    hint = _context_hint(context)
+    prompt = _build_prompt(prompt, hint)
+    if hint:
+        logger.debug("[视觉桥接] 已带上语境 %d 字", len(hint))
+
     plugin_ctx = context.context.context
     provider = plugin_ctx.get_provider_by_id(provider_id)
     if provider is None:
@@ -194,8 +243,9 @@ def _find_tool(context):
     return None
 
 
-def install(context, enabled: bool) -> str:
+def install(context, enabled: bool, context_chars: int = CONTEXT_MAX_CHARS) -> str:
     """装上或者还回去。返回一句状态，给启动日志用。"""
+    SETTINGS["context_chars"] = max(0, int(context_chars or 0))
     if not enabled:
         return _restore()
 
