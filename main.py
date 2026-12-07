@@ -113,6 +113,7 @@ except Exception as exc:  # noqa: BLE001
     )
 
 from . import (
+    caption_context,
     examples_core,
     history_agent,
     no_cut,
@@ -378,6 +379,8 @@ def _wrap_text_chat(original):
 
     async def wrapper(self, *args, **kwargs):
         _ensure_vision_bridge()
+        # 转述图片时补会话文本：不管这次转述从哪条路发起，都在这里补
+        await caption_context.maybe_inject(self, kwargs)
         rewrite_on = _should_handle(self)
         try:
             bound = signature.bind(self, *args, **kwargs)
@@ -430,6 +433,8 @@ def _wrap_text_chat_stream(original):
 
     async def wrapper(self, *args, **kwargs):
         _ensure_vision_bridge()
+        # 转述图片时补会话文本：不管这次转述从哪条路发起，都在这里补
+        await caption_context.maybe_inject(self, kwargs)
         rewrite_on = _should_handle(self)
         try:
             bound = signature.bind(self, *args, **kwargs)
@@ -703,7 +708,7 @@ def _install_send_patch() -> bool:
     PLUGIN_NAME,
     "3303339695",
     "在请求发出前动手术：搜索只掏摘要、会话历史交给助手模型整理、看不了图的模型借图片转述、请求体检、提示词来源追踪、抓包排障",
-    "5.6.2",
+    "5.6.3",
 )
 class ToolMessageFlattenPlugin(Star):
     """只在发请求那一刻动手：换掉工具回传，别的都不碰。"""
@@ -769,6 +774,9 @@ class ToolMessageFlattenPlugin(Star):
         _VISION_CONTEXT_CHARS = _chars("vision_context_chars", 200, 0, 2000)
         # 拼语境的那个模块要知道预算，两条转述路共用
         vision_context.configure(_VISION_CONTEXT_CHARS, _VISION_WANTED)
+        # 转述图片时补会话文本：只认「这次调用是转述模型」这一个条件，不分类
+        caption_context.install(context)
+        caption_context.configure(_VISION_CONTEXT_CHARS, _VISION_WANTED)
         vision_state = vision_bridge.install(
             context, _VISION_WANTED, _VISION_CONTEXT_CHARS
         )
