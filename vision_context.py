@@ -29,13 +29,17 @@ PER_MESSAGE_CHARS = 80
 
 # 语境提示词的写法刻意跟本体保持一致：包在 system_notice 里、英文、指令式。
 # 这样转述模型收到的是一段"系统说明"，而不是插件额外塞的东西。
+#
+# 刻意不让它说"看不到就明说"：转述模型看不出来，不等于图里没有。
+# 它只负责客观描述，看懂看不懂是主模型的事。
 CONTEXT_NOTICE = (
     "\n<system_notice>\n"
     "The image was sent in the following conversation context:\n"
     "{context}\n"
-    "Focus the description on what this context is about. "
-    "If the subject it refers to is not visible, state that plainly "
-    "instead of guessing.\n"
+    "Use this context only to decide which details are worth describing. "
+    "Then describe the image as the instruction above says. "
+    "Do not judge whether the image answers the question; "
+    "just report what is actually there.\n"
     "</system_notice>"
 )
 
