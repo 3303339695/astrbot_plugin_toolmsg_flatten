@@ -59,6 +59,30 @@ PER_MESSAGE_CHARS = 80
 
 _STATE: dict[str, Any] = {"budget": MAX_CHARS, "enabled": True, "plugin_ctx": None}
 
+# 诊断文件。本体的运行日志默认不落盘，翻不到；这里自己写一份小的，
+# 每次转述判定发生了什么，都往 plugin_data\api_trace\caption_context.log 追加一行。
+NOTE_MAX_BYTES = 512 * 1024
+
+
+def _note(message: str) -> None:
+    """往诊断文件追加一行。写不进去就算了，绝不影响转述。"""
+    try:
+        import os
+        import time
+
+        from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
+
+        path = os.path.join(
+            get_astrbot_plugin_data_path(), "api_trace", "caption_context.log"
+        )
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if os.path.exists(path) and os.path.getsize(path) > NOTE_MAX_BYTES:
+            os.replace(path, path + ".1")
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), message))
+    except Exception:  # noqa: BLE001
+        pass
+
 
 def configure(budget: int, enabled: bool = True) -> None:
     _STATE["budget"] = max(0, int(budget or 0))
@@ -241,6 +265,10 @@ async def _upstream_texts(event: Any, plugin_ctx: Any) -> list[str]:
         current_id,
         len(rows),
     )
+    _note(
+        "取上文 会话=%s 平台=%s 行号=%s 查到=%d 行"
+        % (umo, platform_id, current_id, len(rows))
+    )
 
     texts = []
     for row in rows:
@@ -324,14 +352,21 @@ async def maybe_inject(provider: Any, kwargs: dict) -> None:
 
         caption_id = _caption_provider_id(plugin_ctx, event)
         if not caption_id or _provider_id(provider) != caption_id:
+            _note(
+                "跳过 服务商不符：本次=%r 转述模型=%r"
+                % (_provider_id(provider), caption_id)
+            )
             return
 
         hint = await build_hint(event, plugin_ctx)
         if not hint:
+            _note("跳过 语境为空")
             return
 
         kwargs["prompt"] = prompt + NOTICE.format(context=hint)
         logger.debug("[转述语境] 已补上 %d 字会话文本", len(hint))
+        _note("补上 %d 字 上下文=%r" % (len(hint), hint[:160]))
     except Exception as exc:  # noqa: BLE001
         # 补语境出错绝不能把转述搞挂
         logger.debug("[转述语境] 跳过：%s", exc)
+        _note("出错跳过：%r" % (exc,))
