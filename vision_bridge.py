@@ -54,49 +54,6 @@ _STATE = {"installed": False, "tool": None, "orig_call": None}
 SETTINGS = {"context_chars": CONTEXT_MAX_CHARS}
 
 
-async def _context_hint(context) -> str:
-    """拼出"该往哪儿看"的语境。
-
-    优先用数据库里的真实上下文：被引用的那条 + 之前几句 + 用户这一句，
-    总长压在一个预算以内。取不到就退回当前这条消息的文本。
-    """
-    limit = int(SETTINGS.get("context_chars") or 0)
-    if limit <= 0:
-        return ""
-    try:
-        from . import vision_context
-
-        event = context.context.event
-        plugin_ctx = context.context.context
-        built = await vision_context.build(event, plugin_ctx)
-        if built:
-            return built
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("[视觉桥接] 拼上下文失败，退回本条消息：%s", exc)
-
-    try:
-        text = str(context.context.event.message_str or "").strip()
-    except Exception:  # noqa: BLE001
-        return ""
-    if not text:
-        return ""
-    if len(text) > limit:
-        text = text[:limit].rstrip() + "……"
-    return text
-
-
-def _build_prompt(base: str, hint: str) -> str:
-    """把语境并进提示词。写法统一走 vision_context，跟本体风格一致。"""
-    if not hint:
-        return base
-    try:
-        from . import vision_context
-
-        return vision_context.wrap_prompt(base, hint)
-    except Exception:  # noqa: BLE001
-        return base
-
-
 def _main_sees_images(context) -> bool:
     """当前会话的主模型能不能直接看图。
 
@@ -175,10 +132,8 @@ async def _to_text(context, result):
         logger.info("[视觉桥接] 没配图片转述模型，原样放行")
         return result
 
-    hint = await _context_hint(context)
-    prompt = _build_prompt(prompt, hint)
-    if hint:
-        logger.debug("[视觉桥接] 已带上语境 %d 字", len(hint))
+    # 提示词这里一个字都不动。语境由 caption_context 在请求包装那一层统一补，
+    # 用的本体消息表；这里再拼一次会有两个出口，谁先到谁说话，结果就是时好时坏。
 
     plugin_ctx = context.context.context
     provider = plugin_ctx.get_provider_by_id(provider_id)

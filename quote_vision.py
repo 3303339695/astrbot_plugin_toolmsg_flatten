@@ -23,36 +23,12 @@ _STATE: dict[str, Any] = {
 }
 
 
-async def _hint(event: Any, plugin_ctx: Any = None) -> str:
-    """拼出语境：被引用的那条 + 之前几句 + 用户这一句，总长压在预算以内。"""
-    limit = int(_STATE.get("context_chars") or 0)
-    if limit <= 0:
-        return ""
-    try:
-        from . import vision_context
-
-        built = await vision_context.build(event, plugin_ctx)
-        if built:
-            return built
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("[引用图片语境] 拼上下文失败，退回本条消息：%s", exc)
-
-    try:
-        text = str(getattr(event, "message_str", "") or "").strip()
-    except Exception:  # noqa: BLE001
-        return ""
-    if not text:
-        return ""
-    if len(text) > limit:
-        text = text[:limit].rstrip() + "……"
-    return text
-
-
 def _configured_prompt(plugin_ctx: Any, event: Any) -> str:
     """取本体配置里那个图片描述提示词。
 
     引用图片这条路的提示词是写死在代码里的，跟其他三条路不统一。
     这里把它接回配置：只要配置里填了，就用配置的，让四条路口径一致。
+    语境不在这里拼——统一由 caption_context 在请求包装那一层补。
     """
     try:
         umo = str(getattr(event, "unified_msg_origin", "") or "")
@@ -62,18 +38,6 @@ def _configured_prompt(plugin_ctx: Any, event: Any) -> str:
     except Exception as exc:  # noqa: BLE001
         logger.debug("[引用图片语境] 读配置里的提示词失败：%s", exc)
         return ""
-
-
-def _build_caption_prompt(base: str, hint: str) -> str:
-    """把语境并进提示词。写法统一走 vision_context，跟本体风格一致。"""
-    if not hint:
-        return base
-    try:
-        from . import vision_context
-
-        return vision_context.wrap_prompt(base, hint)
-    except Exception:  # noqa: BLE001
-        return base
 
 
 def _install_patch() -> bool:
@@ -96,14 +60,13 @@ def _install_patch() -> bool:
         做法：临时给"转述模型"包一层，让它在被调用时换成带语境的提示词，
         调完立刻还原。这样原函数内部一行都不用复制。
         """
-        hint = await _hint(event, plugin_context)
         configured = _configured_prompt(plugin_context, event)
 
         def _base_prompt(original: str) -> str:
             """优先用配置里的提示词，让这条路跟其他三条口径一致。"""
             return configured or original
 
-        if not hint and not configured:
+        if not configured:
             return await original(
                 event, req, img_cap_prov_id, plugin_context, *args, **kwargs
             )
@@ -119,8 +82,8 @@ def _install_patch() -> bool:
                 async def text_chat_with_hint(*a, **kw):
                     prompt = kw.get("prompt")
                     if isinstance(prompt, str) and prompt.strip():
-                        base = _base_prompt(prompt)
-                        kw["prompt"] = _build_caption_prompt(base, hint)
+                        # 只把提示词接回配置；语境交给门口那道闸，别在这里拼第二遍
+                        kw["prompt"] = _base_prompt(prompt)
                     return await real(*a, **kw)
 
                 provider.text_chat = text_chat_with_hint
