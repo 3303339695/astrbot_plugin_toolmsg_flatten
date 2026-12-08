@@ -199,6 +199,7 @@ async def _upstream_texts(event: Any, plugin_ctx: Any) -> list[str]:
     except Exception:  # noqa: BLE001
         return []
     if not platform_id or not umo:
+        logger.debug("[转述语境] 会话标识不全：platform=%r umo=%r", platform_id, umo)
         return []
 
     try:
@@ -232,6 +233,14 @@ async def _upstream_texts(event: Any, plugin_ctx: Any) -> list[str]:
     if not has_id and rows:
         # 没有行号时，最新那条可能就是当前这条，丢掉
         rows = rows[:-1]
+
+    logger.debug(
+        "[转述语境] 会话=%s 平台=%s 行号=%s 查到 %d 行",
+        umo,
+        platform_id,
+        current_id,
+        len(rows),
+    )
 
     texts = []
     for row in rows:
