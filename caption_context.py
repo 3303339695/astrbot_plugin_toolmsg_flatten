@@ -10,13 +10,20 @@
 
 ## 文本从哪来
 
-按可靠程度取三样，够用为止：
+三样，够用为止：
 
-1. **这一条的正文**——`event.message_str`，永远在内存里，不依赖任何落盘；
+1. **这一条的正文**——`event.message_str`，永远在内存里；
 2. **被引用的那条**——`Reply` 组件自己带好的文本；
-3. **这一轮之前几句**——本体 `GroupChatContext` 在内存里按会话留的 `raw_records`。
-   刻意不用 `platform_message_history` 那张表：它是异步落盘的，还可能滞后几小时，
-   拿它拼语境等于拿旧话骗模型。
+3. **这一条之前几句**——本体自己那张 `platform_message_history` 表。
+   它就是本体的消息本地存储，每条群消息进来当场写一行，还顺手把行号塞在
+   事件的 `_current_platform_message_history_id` 里。用行号当分界取它之前的，
+   不用猜时间、不用比文本。
+
+注意表里的时间是世界时，比本地慢八小时——**但这不重要**，因为这里按行号排序，
+不看时间。
+
+本体存的结构是 `{"type": "user", "message": [{"type": "plain", "text": "…"}]}`，
+正文在 `message[].text` 里，@ 和引用各有自己的字段，得拆开拼。
 
 拼的时候按预算裁，**从最老的开始丢**，保证「这一条正文」永远活着。
 
@@ -46,7 +53,7 @@ NOTICE = (
 # 一共给多少字。转述模型只是要「知道往哪儿看」，不是让它总结对话。
 MAX_CHARS = 400
 # 之前几句最多取几条
-UPSTREAM_COUNT = 5
+UPSTREAM_COUNT = 6
 # 每条最多留多少字，防止一条长文把预算吃光
 PER_MESSAGE_CHARS = 80
 
@@ -59,7 +66,7 @@ def configure(budget: int, enabled: bool = True) -> None:
 
 
 def install(plugin_ctx: Any) -> None:
-    """记下插件上下文，供取配置用。真正的钩子挂在 main 的请求包装上。"""
+    """记下插件上下文，供取配置和查库用。真正的钩子挂在 main 的请求包装上。"""
     _STATE["plugin_ctx"] = plugin_ctx
 
 
@@ -129,49 +136,112 @@ def _reply_text(event: Any) -> str:
     return ""
 
 
-def _group_context_module():
-    """本体那个在内存里按会话留原文的 GroupChatContext 实例。
+def _part_text(part: Any) -> str:
+    """本体存的一条消息里，单个部件的文字。"""
+    if not isinstance(part, dict):
+        return ""
+    kind = part.get("type")
+    if kind == "plain":
+        return str(part.get("text") or "")
+    if kind == "at":
+        name = str(part.get("name") or part.get("user_id") or "").strip()
+        return f"@{name}" if name else ""
+    if kind == "reply":
+        who = str(part.get("sender_name") or "").strip()
+        text = str(part.get("text") or "").strip()
+        if not text:
+            return ""
+        return f"[引用{(' ' + who) if who else ''}]: {text}"
+    return ""
 
-    它跟群聊上下文注入用的是同一份数据，所以永远是最新的——
-    数据库那张表是异步落盘的，靠不住。
-    """
-    try:
-        from astrbot.core.star.star import star_map
 
-        for metadata in list(star_map.values()):
-            instance = getattr(metadata, "star_cls", None)
-            module = getattr(instance, "group_chat_context", None)
-            if module is not None:
-                return module
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("[转述语境] 拿不到群聊上下文模块：%s", exc)
-    return None
-
-
-def _upstream_texts(event: Any) -> list[str]:
-    """这一轮之前几句的原文。取不到就返回空。"""
-    module = _group_context_module()
-    if module is None:
-        return []
-    try:
-        umo = str(getattr(event, "unified_msg_origin", "") or "")
-        records = getattr(module, "raw_records", {}).get(umo)
-        if not records:
-            return []
-        raw = list(records)
-        # 当前这条可能已经在里面了，切掉它和它之后的
-        index = event.get_extra("_group_context_raw_idx", None)
-        if isinstance(index, int) and 0 <= index <= len(raw):
-            raw = raw[:index]
+def _row_text(row: Any) -> str:
+    """把库里的一行拼成"[谁]: 说了什么"，跟本体群聊上下文一个写法。"""
+    content = getattr(row, "content", None)
+    pieces: list[str] = []
+    if isinstance(content, dict):
+        chain = content.get("message")
+        if isinstance(chain, list):
+            for part in chain:
+                text = _part_text(part)
+                if text.strip():
+                    pieces.append(text.strip())
         else:
-            raw = raw[:-1] if raw else raw
-        return raw[-UPSTREAM_COUNT:]
+            text = content.get("text")
+            if isinstance(text, str) and text.strip():
+                pieces.append(text.strip())
+    elif isinstance(content, list):
+        for part in content:
+            text = _part_text(part)
+            if text.strip():
+                pieces.append(text.strip())
+
+    body = " ".join(pieces).strip()
+    if not body:
+        return ""
+    who = str(getattr(row, "sender_name", "") or "").strip() or "unknown"
+    return f"[{who}]: {_clip(body, PER_MESSAGE_CHARS)}"
+
+
+async def _upstream_texts(event: Any, plugin_ctx: Any) -> list[str]:
+    """这一条消息之前几句的原文。取不到就返回空。"""
+    try:
+        from sqlalchemy import select
+
+        from astrbot.core.db.po import PlatformMessageHistory
     except Exception as exc:  # noqa: BLE001
-        logger.debug("[转述语境] 取前几句失败：%s", exc)
+        logger.debug("[转述语境] 拿不到数据库模型：%s", exc)
         return []
 
+    try:
+        platform_id = str(event.get_platform_id() or "")
+        umo = str(event.unified_msg_origin or "")
+    except Exception:  # noqa: BLE001
+        return []
+    if not platform_id or not umo:
+        return []
 
-def build_hint(event: Any) -> str:
+    try:
+        db = plugin_ctx.get_db()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("[转述语境] 拿不到数据库：%s", exc)
+        return []
+
+    # 本体写这条消息时，把行号留在了事件上。有它就能精确取"之前的"。
+    current_id = event.get_extra("_current_platform_message_history_id", None)
+    has_id = isinstance(current_id, int)
+    limit = UPSTREAM_COUNT if has_id else UPSTREAM_COUNT + 1
+
+    try:
+        stmt = select(PlatformMessageHistory).where(
+            PlatformMessageHistory.platform_id == platform_id,
+            PlatformMessageHistory.user_id == umo,
+        )
+        if has_id:
+            stmt = stmt.where(PlatformMessageHistory.id < current_id)
+        stmt = stmt.order_by(PlatformMessageHistory.id.desc()).limit(limit)
+        async with db.get_db() as session:
+            result = await session.execute(stmt)
+            rows = list(result.scalars().all())
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("[转述语境] 查上文失败：%s", exc)
+        return []
+
+    # 查出来是新的在前，倒回去才是说话顺序
+    rows.reverse()
+    if not has_id and rows:
+        # 没有行号时，最新那条可能就是当前这条，丢掉
+        rows = rows[:-1]
+
+    texts = []
+    for row in rows:
+        text = _row_text(row)
+        if text:
+            texts.append(text)
+    return texts
+
+
+async def build_hint(event: Any, plugin_ctx: Any) -> str:
     """拼出交给转述模型的语境。拼不出东西就返回空串。"""
     budget = int(_STATE.get("budget") or 0)
     if budget <= 0:
@@ -183,7 +253,7 @@ def build_hint(event: Any) -> str:
         current = ""
 
     pieces: list[str] = []
-    for item in _upstream_texts(event):
+    for item in await _upstream_texts(event, plugin_ctx):
         text = _clip(item, PER_MESSAGE_CHARS)
         if text:
             pieces.append(text)
@@ -247,7 +317,7 @@ async def maybe_inject(provider: Any, kwargs: dict) -> None:
         if not caption_id or _provider_id(provider) != caption_id:
             return
 
-        hint = build_hint(event)
+        hint = await build_hint(event, plugin_ctx)
         if not hint:
             return
 
