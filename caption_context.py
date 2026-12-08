@@ -62,6 +62,21 @@ _STATE: dict[str, Any] = {"budget": MAX_CHARS, "enabled": True, "plugin_ctx": No
 # 诊断文件。本体的运行日志默认不落盘，翻不到；这里自己写一份小的，
 # 每次转述判定发生了什么，都往 plugin_data\api_trace\caption_context.log 追加一行。
 NOTE_MAX_BYTES = 512 * 1024
+VERSION = "5.6.8"
+
+
+def _note_path() -> str:
+    import os
+    import tempfile
+
+    try:
+        from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
+
+        return os.path.join(
+            get_astrbot_plugin_data_path(), "api_trace", "caption_context.log"
+        )
+    except Exception:  # noqa: BLE001
+        return os.path.join(tempfile.gettempdir(), "caption_context.log")
 
 
 def _note(message: str) -> None:
@@ -70,11 +85,7 @@ def _note(message: str) -> None:
         import os
         import time
 
-        from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
-
-        path = os.path.join(
-            get_astrbot_plugin_data_path(), "api_trace", "caption_context.log"
-        )
+        path = _note_path()
         os.makedirs(os.path.dirname(path), exist_ok=True)
         if os.path.exists(path) and os.path.getsize(path) > NOTE_MAX_BYTES:
             os.replace(path, path + ".1")
@@ -82,6 +93,11 @@ def _note(message: str) -> None:
             handle.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), message))
     except Exception:  # noqa: BLE001
         pass
+
+
+# 载入即记一笔：文件里出现这一行，就说明这个版本真的被导入了。
+# 面板上那个版本号是读 metadata 的，靠不住。
+_note("模块载入 caption_context v" + VERSION)
 
 
 def configure(budget: int, enabled: bool = True) -> None:
@@ -92,6 +108,7 @@ def configure(budget: int, enabled: bool = True) -> None:
 def install(plugin_ctx: Any) -> None:
     """记下插件上下文，供取配置和查库用。真正的钩子挂在 main 的请求包装上。"""
     _STATE["plugin_ctx"] = plugin_ctx
+    _note("插件安装完成 v" + VERSION + "，路径=" + _note_path())
 
 
 # ---------------------------------------------------------------- 判断这次是不是转述
@@ -320,6 +337,22 @@ async def build_hint(event: Any, plugin_ctx: Any) -> str:
 
 async def maybe_inject(provider: Any, kwargs: dict) -> None:
     """如果这次调用是在转述图片，就把语境拼进提示词。别的什么都不做。"""
+    # 带图的调用很少，进来就先记一笔，免得又出现"什么都没发生、也不知道为什么"
+    try:
+        if kwargs.get("image_urls"):
+            _note(
+                "进入 服务商=%r 提示词头=%r 图数=%d 带上下文=%r 已带标记=%r"
+                % (
+                    _provider_id(provider),
+                    str(kwargs.get("prompt") or "")[:40],
+                    len(kwargs.get("image_urls") or []),
+                    bool(kwargs.get("contexts")),
+                    MARK in str(kwargs.get("prompt") or ""),
+                )
+            )
+    except Exception:  # noqa: BLE001
+        pass
+
     try:
         if not _STATE.get("enabled", True):
             return
