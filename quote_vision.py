@@ -1,12 +1,13 @@
-"""引用消息里的图片，转述时也带上语境。
+"""引用消息里的图片，转述时用回配置里那句提示词。
 
 本体处理"引用一条消息"时，如果被引用的是图片、而主模型看不了图，会调一次
 图片转述模型，把图换成文字塞进 <Quoted Message> 里。
 
 问题在于：那次转述用的提示词是写死的一句英文（"Please describe the image
-content."），完全不知道用户正问什么。于是描述泛泛，抓不住重点。
+content."），跟其他几条路不统一。
 
-这个模块只改一件事：转述时把那句话的语境带上。别的分支（主模型能看图、
+这个模块只改一件事：把那次调用的提示词接回配置。语境不在这里拼——统一由
+caption_context 在请求包装那一层补，出口只能有一个。别的分支（主模型能看图、
 没配转述模型、动图）全部按原样走本体逻辑。
 """
 
@@ -19,7 +20,6 @@ from astrbot.api import logger
 _STATE: dict[str, Any] = {
     "installed": False,
     "original": None,
-    "context_chars": 200,
 }
 
 
@@ -141,8 +141,7 @@ def _install_patch() -> bool:
     return True
 
 
-def install(enabled: bool, context_chars: int = 200) -> str:
-    _STATE["context_chars"] = max(0, int(context_chars or 0))
+def install(enabled: bool) -> str:
     if not enabled:
         return _restore()
     if _STATE["installed"]:

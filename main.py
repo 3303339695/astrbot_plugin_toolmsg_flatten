@@ -122,7 +122,6 @@ from . import (
     search_digest,
     trace_core,
     vision_bridge,
-    vision_context,
 )
 from .flatten_core import (
     DEFAULT_RESULT_MAX_CHARS,
@@ -167,7 +166,7 @@ _PLUGIN_CTX = None
 _VISION_WANTED = True
 _VISION_TRIED = False
 # 交给转述模型的语境最多多少字，0 表示不给语境
-_VISION_CONTEXT_CHARS = 200
+_CAPTION_CONTEXT_CHARS = 200
 
 
 def _limit_prompt() -> str:
@@ -362,7 +361,7 @@ def _ensure_vision_bridge() -> None:
         _VISION_TRIED = True
         return
     try:
-        state = vision_bridge.install(_PLUGIN_CTX, True, _VISION_CONTEXT_CHARS)
+        state = vision_bridge.install(_PLUGIN_CTX, True)
     except Exception as exc:  # noqa: BLE001
         logger.warning("[工具行为改写] 视觉桥接补装失败：%s", exc)
         _VISION_TRIED = True
@@ -708,7 +707,7 @@ def _install_send_patch() -> bool:
     PLUGIN_NAME,
     "3303339695",
     "在请求发出前动手术：搜索只掏摘要、会话历史交给助手模型整理、看不了图的模型借图片转述、请求体检、提示词来源追踪、抓包排障",
-    "5.6.9",
+    "5.7.0",
 )
 class ToolMessageFlattenPlugin(Star):
     """只在发请求那一刻动手：换掉工具回传，别的都不碰。"""
@@ -768,23 +767,19 @@ class ToolMessageFlattenPlugin(Star):
 
         # 视觉桥接：得等视觉回溯把工具注册进来才找得到，加载顺序不一定，
         # 所以先把入口记下，第一次请求时再补一次（见 _ensure_vision_bridge）。
-        global _PLUGIN_CTX, _VISION_WANTED, _VISION_CONTEXT_CHARS
+        global _PLUGIN_CTX, _VISION_WANTED, _CAPTION_CONTEXT_CHARS
         _PLUGIN_CTX = context
         _VISION_WANTED = _config_flag(config, "vision_bridge", True)
-        _VISION_CONTEXT_CHARS = _chars("vision_context_chars", 200, 0, 2000)
-        # 拼语境的那个模块要知道预算，两条转述路共用
-        vision_context.configure(_VISION_CONTEXT_CHARS, _VISION_WANTED)
-        # 转述图片时补会话文本：只认「这次调用是转述模型」这一个条件，不分类
+        _CAPTION_CONTEXT_CHARS = _chars("vision_context_chars", 200, 0, 2000)
+        # 语境只有一个出口：caption_context 在请求包装那一层统一补。
+        # 视觉桥接和引用图片只管换图、换提示词，不再各自拼一遍。
         caption_context.install(context)
-        caption_context.configure(_VISION_CONTEXT_CHARS, _VISION_WANTED)
-        vision_state = vision_bridge.install(
-            context, _VISION_WANTED, _VISION_CONTEXT_CHARS
-        )
+        caption_context.configure(_CAPTION_CONTEXT_CHARS, _VISION_WANTED)
+        vision_state = vision_bridge.install(context, _VISION_WANTED)
         # 引用消息里的图片转述走的是本体另一条路，单独接管
         try:
             quote_state = quote_vision.install(
-                _VISION_WANTED and _VISION_CONTEXT_CHARS > 0,
-                _VISION_CONTEXT_CHARS,
+                _VISION_WANTED and _CAPTION_CONTEXT_CHARS > 0
             )
         except Exception as exc:  # noqa: BLE001
             quote_state = "没装上（%s）" % exc

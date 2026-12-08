@@ -44,14 +44,7 @@ DEFAULT_PROMPT = (
 # 转述结果的长度兜底，防止描述写成长篇塞爆上下文
 CAPTION_MAX_CHARS = 500
 
-# 交给转述模型的"语境"最多留多少字。太少它抓不住重点，太多又变成
-# 把整段对话塞给它——这段文本只用来告诉它"该往哪儿看"，不是让它总结对话。
-CONTEXT_MAX_CHARS = 200
-
 _STATE = {"installed": False, "tool": None, "orig_call": None}
-
-# 运行时设置，install 时由主模块写进来
-SETTINGS = {"context_chars": CONTEXT_MAX_CHARS}
 
 
 def _main_sees_images(context) -> bool:
@@ -204,9 +197,8 @@ def _find_tool(context):
     return None
 
 
-def install(context, enabled: bool, context_chars: int = CONTEXT_MAX_CHARS) -> str:
+def install(context, enabled: bool) -> str:
     """装上或者还回去。返回一句状态，给启动日志用。"""
-    SETTINGS["context_chars"] = max(0, int(context_chars or 0))
     if not enabled:
         return _restore()
 
