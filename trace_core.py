@@ -41,6 +41,47 @@ from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
 
 _PATCH_FLAG = "__toolmsg_flatten_trace_patched__"
 
+# 正在飞出去的请求：条目 id -> {"task": 等这次请求的那个任务, "start": 单调时钟, "model": 模型名}
+#
+# 抓包页每一行那个「终止」按钮按这张表点名。掐的是"等这次请求"的那个任务：
+# 上游卡死时它正在 await 网络，不掐任务就只能等它自己超时。
+_LIVE: dict[str, dict[str, Any]] = {}
+# 哪些是被手动掐掉的：写在记录里显示成「已终止」，而不是「失败」
+_ABORTED: set[str] = set()
+
+
+def live_count() -> int:
+    """现在有几个请求正在飞。"""
+    return len(_LIVE)
+
+
+def abort_call(entry_id: str) -> dict[str, Any]:
+    """只终止一条正在飞的请求。"""
+    entry_id = str(entry_id or "").strip()
+    if not entry_id:
+        return {"ok": False, "error": "没有给出请求 id"}
+    item = _LIVE.get(entry_id)
+    if not item:
+        return {"ok": False, "error": "这条请求已经结束了"}
+
+    task = item.get("task")
+    if task is None or task.done():
+        _LIVE.pop(entry_id, None)
+        return {"ok": False, "error": "这条请求已经结束了"}
+
+    _ABORTED.add(entry_id)
+    try:
+        task.cancel()
+    except Exception as exc:  # noqa: BLE001
+        _ABORTED.discard(entry_id)
+        return {"ok": False, "error": "取消失败：%s" % exc}
+
+    try:
+        elapsed = max(0.0, time.monotonic() - float(item.get("start") or 0.0))
+    except (TypeError, ValueError):
+        elapsed = 0.0
+    return {"ok": True, "model": item.get("model") or "", "seconds": elapsed}
+
 # 自己的插件目录名：判断"谁发起的"时要跳过，不然永远认成自己
 _SELF_PLUGIN = "astrbot_plugin_toolmsg_flatten"
 
@@ -683,18 +724,35 @@ def _finish_record(
             )
     except Exception as exc:
         logger.warning("[抓包] 整理模型响应失败：%s", exc)
+    _forget(snapshot)
+
+
+def _forget(snapshot: dict[str, Any]) -> None:
+    """这条请求结束了，从「正在飞」的名册上摘掉。"""
+    try:
+        entry_id = str(snapshot.get("id") or "")
+    except Exception:  # noqa: BLE001
+        return
+    if entry_id:
+        _LIVE.pop(entry_id, None)
+        _ABORTED.discard(entry_id)
 
 
 def _fail_record(snapshot: dict[str, Any], error: BaseException) -> None:
     try:
+        entry_id = snapshot.get("id") or ""
+        aborted = bool(entry_id) and entry_id in _ABORTED
         snapshot.update({
-            "status": "failed",
-            "error": "%s: %s" % (type(error).__name__, str(error)),
+            "status": "aborted" if aborted else "failed",
+            "error": "已在抓包页手动终止"
+            if aborted
+            else "%s: %s" % (type(error).__name__, str(error)),
             "duration_ms": max(0, round((time.time() - datetime.fromisoformat(snapshot["time"]).timestamp()) * 1000)),
         })
         _write_dump(snapshot)
     except Exception as exc:
         logger.warning("[抓包] 记录失败状态出错：%s", exc)
+    _forget(snapshot)
 
 
 class _UsageStream:
@@ -1029,6 +1087,8 @@ def list_entries(day: str, query: str = "") -> list[dict[str, Any]]:
             "index": index,
             "id": record.get("id") or "legacy:%d" % index,
             "status": _effective_status(record),
+            # 这条现在还在飞吗？抓包页只给还在飞的显示「终止」
+            "live": bool(record.get("id")) and record.get("id") in _LIVE,
             "revision": hashlib.sha256(json.dumps(record, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:16],
             "time": record.get("time", ""),
             "model": record.get("model") or "",
@@ -1292,6 +1352,16 @@ def install(
                 _write_dump(snapshot)
             except Exception as exc:
                 logger.debug("[抓包] 读取请求失败：%s", exc)
+
+        # 记在册上：抓包页那一列「终止」按 id 点名，掐的就是这个任务
+        entry_id = str(snapshot.get("id") or "") if snapshot else ""
+        current_task = asyncio.current_task()
+        if entry_id and current_task is not None:
+            _LIVE[entry_id] = {
+                "task": current_task,
+                "start": time.monotonic(),
+                "model": snapshot.get("model") or "",
+            }
 
         try:
             result = await original(self, *args, **kwargs)

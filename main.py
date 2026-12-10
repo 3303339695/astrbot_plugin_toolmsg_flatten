@@ -707,7 +707,7 @@ def _install_send_patch() -> bool:
     PLUGIN_NAME,
     "3303339695",
     "在请求发出前动手术：搜索只掏摘要、会话历史交给助手模型整理、看不了图的模型借图片转述、请求体检、提示词来源追踪、抓包排障",
-    "5.7.0",
+    "5.7.1",
 )
 class ToolMessageFlattenPlugin(Star):
     """只在发请求那一刻动手：换掉工具回传，别的都不碰。"""
@@ -890,6 +890,9 @@ class ToolMessageFlattenPlugin(Star):
             context.register_web_api(
                 "/%s/trace/stop_all" % PLUGIN_NAME, self.trace_stop_all, ["POST"], "终止所有会话里正在运行的任务"
             )
+            context.register_web_api(
+                "/%s/trace/stop_one" % PLUGIN_NAME, self.trace_stop_one, ["POST"], "只终止某一条正在飞的请求"
+            )
         except Exception as exc:  # noqa: BLE001
             logger.warning("[工具行为改写] 注册抓包界面接口失败：%s", exc)
 
@@ -1012,6 +1015,31 @@ class ToolMessageFlattenPlugin(Star):
             "stopped": stopped,
             "failed": failed,
         })
+
+    async def trace_stop_one(self):
+        """只终止一条正在飞的请求。
+
+        /stop 那种"停止请求"要等这一次网络往返回来才生效——上游卡死的时候
+        它等的那一步正是不会回来的。所以这里直接掐掉等这次请求的那个任务，
+        谁在等它谁就结束，不必等到超时。
+        """
+        try:
+            payload = await request.json(default={})
+        except Exception:  # noqa: BLE001
+            payload = {}
+        entry_id = str((payload or {}).get("id", "") or "").strip()
+        if not entry_id:
+            return json_response({"ok": False, "error": "缺少请求 id"})
+
+        result = trace_core.abort_call(entry_id)
+        if result.get("ok"):
+            logger.warning(
+                "[工具行为改写] 抓包页终止了单条请求：%s（%s，已跑 %.0f 秒）",
+                entry_id,
+                result.get("model") or "未知模型",
+                float(result.get("seconds") or 0.0),
+            )
+        return json_response(result)
 
     # ------------------------------------------------------------ 抓包文件管理
 

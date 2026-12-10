@@ -145,6 +145,7 @@ function visibleEntries() {
 
 function statusInfo(status) {
   if (status === "failed") return { cls: "is-failed", label: "失败" };
+  if (status === "aborted") return { cls: "is-aborted", label: "已终止" };
   if (status === "timeout") return { cls: "is-timeout", label: "已超时" };
   if (status === "pending") return { cls: "is-pending", label: "进行中" };
   return { cls: "is-complete", label: "完成" };
@@ -352,6 +353,10 @@ function renderListMeta() {
 
 function createEntryNode(entry) {
   const status = statusInfo(entry.status);
+  const row = document.createElement("div");
+  row.className = "entry-row";
+  row.dataset.id = entry.id;
+
   const button = document.createElement("button");
   button.type = "button";
   button.className = `entry ${status.cls}`;
@@ -393,7 +398,89 @@ function createEntryNode(entry) {
   button.addEventListener("click", () => {
     openEntry(entry.index);
   });
-  return button;
+  row.append(button);
+
+  // 还在飞的才给「终止」：已经结束的没有可掐的东西
+  if (entry.live) {
+    row.classList.add("has-stop");
+    row.append(createStopButton(entry));
+  }
+  return row;
+}
+
+// 每条请求一个「终止」：点一次变「确认终止」，五秒内再点才真动手。
+// 只掐这一条，别的请求不受影响。
+const armedStops = new Map();
+
+function resetStopButton(node) {
+  node.disabled = false;
+  node.classList.remove("is-armed", "is-busy");
+  setText(node, "终止");
+  node.title = "只终止这一次 API 请求，不影响别的";
+}
+
+function createStopButton(entry) {
+  const stop = document.createElement("button");
+  stop.type = "button";
+  stop.className = "entry-stop";
+  stop.dataset.id = entry.id;
+  if (armedStops.has(entry.id)) {
+    stop.classList.add("is-armed");
+    setText(stop, "确认终止");
+    stop.title = "再点一次，只停这一条请求";
+  } else {
+    setText(stop, "终止");
+    stop.title = "只终止这一次 API 请求，不影响别的";
+  }
+  stop.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    onStopEntry(entry, stop);
+  });
+  return stop;
+}
+
+function onStopEntry(entry, node) {
+  const timer = armedStops.get(entry.id);
+  if (!timer) {
+    const handle = setTimeout(() => {
+      armedStops.delete(entry.id);
+      if (node.isConnected) resetStopButton(node);
+    }, 5000);
+    armedStops.set(entry.id, handle);
+    node.classList.add("is-armed");
+    setText(node, "确认终止");
+    node.title = "再点一次，只停这一条请求";
+    setNotice(
+      `再点一次「确认终止」：只停 ${modelOf(entry) || "这一条"}，别的请求不动。`,
+    );
+    return;
+  }
+
+  clearTimeout(timer);
+  armedStops.delete(entry.id);
+  node.disabled = true;
+  node.classList.add("is-busy");
+  node.classList.remove("is-armed");
+  setText(node, "终止中…");
+
+  callPost("trace/stop_one", { id: entry.id })
+    .then((result) => {
+      const data = resultData(result);
+      if (data && data.ok === false) {
+        setNotice("终止失败：" + (data.error || "原因不明"));
+        resetStopButton(node);
+        return;
+      }
+      const seconds = Math.round(Number(data && data.seconds) || 0);
+      const model = (data && data.model) || modelOf(entry) || "这条";
+      setNotice(`已终止 ${model} 请求（跑了 ${seconds} 秒）。`);
+      loadEntries();
+    })
+    .catch((error) => {
+      setNotice("终止失败：" + errorText(error));
+      resetStopButton(node);
+    });
 }
 
 function inlineText(text) {

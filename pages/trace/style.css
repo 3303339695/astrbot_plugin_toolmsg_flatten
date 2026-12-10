@@ -781,6 +781,72 @@ select.control {
   color: #7e9b93;
 }
 
+.state.is-aborted {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.entry.is-aborted {
+  border-color: rgba(224, 117, 109, 0.32);
+}
+
+.entry.is-aborted.active {
+  border-color: var(--danger);
+  background: var(--danger-soft);
+}
+
+/* 每条正在飞的请求右下角那个「终止」：两段式，点一次变确认 */
+.entry-row {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
+
+.entry-row.has-stop .entry-bottom {
+  padding-right: 78px;
+}
+
+.entry-stop {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  padding: 1px 10px;
+  border: 1px solid rgba(224, 117, 109, 0.45);
+  border-radius: 999px;
+  background: rgba(224, 117, 109, 0.08);
+  color: var(--danger);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 18px;
+  cursor: pointer;
+  transition:
+    background 0.15s ease,
+    border-color 0.15s ease,
+    color 0.15s ease;
+}
+
+.entry-stop:hover {
+  background: rgba(224, 117, 109, 0.2);
+  border-color: rgba(224, 117, 109, 0.85);
+}
+
+.entry-stop:focus-visible {
+  outline: 2px solid rgba(224, 117, 109, 0.5);
+  outline-offset: 2px;
+}
+
+.entry-stop.is-armed {
+  border-color: var(--danger);
+  background: var(--danger);
+  color: #17191c;
+  font-weight: 600;
+}
+
+.entry-stop.is-busy {
+  opacity: 0.55;
+  cursor: default;
+}
+
 .empty {
   margin: 0;
   padding: 24px 12px;
