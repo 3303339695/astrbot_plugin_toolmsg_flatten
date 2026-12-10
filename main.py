@@ -378,6 +378,8 @@ def _wrap_text_chat(original):
 
     async def wrapper(self, *args, **kwargs):
         _ensure_vision_bridge()
+        # 引用图片转述那次：把本体写死的英文提示词接回配置（只在这次任务上生效）
+        quote_vision.apply_pending_prompt(kwargs)
         # 转述图片时补会话文本：不管这次转述从哪条路发起，都在这里补
         await caption_context.maybe_inject(self, kwargs)
         rewrite_on = _should_handle(self)
@@ -432,6 +434,8 @@ def _wrap_text_chat_stream(original):
 
     async def wrapper(self, *args, **kwargs):
         _ensure_vision_bridge()
+        # 引用图片转述那次：把本体写死的英文提示词接回配置（只在这次任务上生效）
+        quote_vision.apply_pending_prompt(kwargs)
         # 转述图片时补会话文本：不管这次转述从哪条路发起，都在这里补
         await caption_context.maybe_inject(self, kwargs)
         rewrite_on = _should_handle(self)
@@ -707,7 +711,7 @@ def _install_send_patch() -> bool:
     PLUGIN_NAME,
     "3303339695",
     "在请求发出前动手术：搜索只掏摘要、会话历史交给助手模型整理、看不了图的模型借图片转述、请求体检、提示词来源追踪、抓包排障",
-    "5.7.2",
+    "5.7.3",
 )
 class ToolMessageFlattenPlugin(Star):
     """只在发请求那一刻动手：换掉工具回传，别的都不碰。"""

@@ -13,6 +13,7 @@ caption_context 在请求包装那一层补，出口只能有一个。别的分�
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from typing import Any
 
 from astrbot.api import logger
@@ -20,6 +21,33 @@ from astrbot.api import logger
 # 本体处理"引用消息里的图"时，写死在代码里的那句提示词。
 # 临时包装只认这一句——它不会出现在别的调用里。
 QUOTE_CAPTION_PROMPT = "Please describe the image content."
+
+# 这条任务正在做「引用图片转述」时，这里放着配置里那句中文提示词。
+# 是"当前任务"上的标记，不是 provider 身上的属性：任务结束就没了，
+# 并发时也不会互相污染。
+_PENDING: ContextVar[str] = ContextVar("toolmsg_quote_caption_prompt", default="")
+
+
+def apply_pending_prompt(kwargs: dict) -> None:
+    """请求层调用：这条任务正在转述引用图，就把本体的那句英文换成配置里的。
+
+    只认本体写死的那句英文；别的调用（选图、检索词、任何插件的）一个字不碰。
+    """
+    try:
+        configured = _PENDING.get()
+        if not configured:
+            return
+        prompt = kwargs.get("prompt")
+        if not isinstance(prompt, str):
+            return
+        text = prompt.strip()
+        if not text.startswith(QUOTE_CAPTION_PROMPT):
+            return
+        # 动图那类会在后面接一段附注，原样留住
+        kwargs["prompt"] = configured + text[len(QUOTE_CAPTION_PROMPT) :]
+    except Exception:  # noqa: BLE001
+        return
+
 
 _STATE: dict[str, Any] = {
     "installed": False,
@@ -40,14 +68,45 @@ def _clear_stale_hooks(plugin_ctx: Any) -> None:
         return
     for provider in providers:
         try:
-            if not getattr(provider, "_quote_vision_hooked", False):
+            attributes = getattr(provider, "__dict__", None)
+            hooked = getattr(provider, "_quote_vision_hooked", False)
+            inner = attributes.get("text_chat") if isinstance(attributes, dict) else None
+            # 认两种痕迹：带标记的，或者实例上趴着本模块闭包的（旧代码可能只留了后者）
+            if not hooked and str(
+                getattr(inner, "__module__", "") or ""
+            ) != __name__:
                 continue
-            provider.__dict__.pop("text_chat", None)
+            if isinstance(attributes, dict):
+                attributes.pop("text_chat", None)
             try:
                 delattr(provider, "_quote_vision_hooked")
             except Exception:  # noqa: BLE001
                 setattr(provider, "_quote_vision_hooked", False)
             logger.info("[引用图片语境] 摘掉一个上一次遗留的临时包装")
+        except Exception:  # noqa: BLE001
+            continue
+
+
+def _repair_context(plugin_ctx: Any) -> None:
+    """把可能被旧做法改坏的「取 provider」两个方法还原回类上的实现。
+
+    旧做法临时替换过这两个方法；两次并发时会把对方存成"原方法"，
+    还原之后留在实例上的那个包装就永远不撤了——之后谁通过它取 provider，
+    拿到的都带着改提示词的包装。这里认一下：实例属性里有属于本模块的闭包，
+    就删掉，让它回落到类方法。
+    """
+    attributes = getattr(plugin_ctx, "__dict__", None)
+    if not isinstance(attributes, dict):
+        return
+    for name in ("get_provider_by_id", "get_using_provider_async"):
+        current = attributes.get(name)
+        if current is None:
+            continue
+        if str(getattr(current, "__module__", "") or "") != __name__:
+            continue
+        try:
+            delattr(plugin_ctx, name)
+            logger.info("[引用图片语境] 还原一个上一次遗留的取模型包装：%s", name)
         except Exception:  # noqa: BLE001
             continue
 
@@ -84,89 +143,34 @@ def _install_patch() -> bool:
         return True
 
     async def patched(event, req, img_cap_prov_id, plugin_context, *args, **kwargs):
-        """走原逻辑，只把转述那次调用的提示词换成带语境的。
+        """走原逻辑，只把转述那次调用的提示词接回配置。
 
-        做法：临时给"转述模型"包一层，让它在被调用时换成带语境的提示词，
-        调完立刻还原。这样原函数内部一行都不用复制。
+        做法变了：不再给 provider 挂临时包装。
+        那套包装是挂在实例上的，并发时两次包装互相把对方存成"原方法"，
+        还回去就还错了，最后会留下一个永远不撤的包装——之后走这台模型的
+        每一次调用都被改成转述句，表情管理器选图那次就被改成
+        「请用中文描述画面」却没有图，模型只能反问要图。
+
+        现在只在**当前这条任务**上打一个标记；请求层看见标记、又看见本体
+        写死的这句英文，才换提示词。任务一结束标记自动消失，provider 上
+        一个字节也不留。
         """
         configured = _configured_prompt(plugin_context, event)
-
-        def _base_prompt(original: str) -> str:
-            """优先用配置里的提示词，让这条路跟其他三条口径一致。"""
-            return configured or original
-
         if not configured:
             return await original(
                 event, req, img_cap_prov_id, plugin_context, *args, **kwargs
             )
 
-        wrapped: list[tuple[Any, Any]] = []
-
-        def _wrap_provider(provider):
-            if provider is None or getattr(provider, "_quote_vision_hooked", False):
-                return provider
-            try:
-                real = provider.text_chat
-
-                async def text_chat_with_hint(*a, **kw):
-                    prompt = kw.get("prompt")
-                    # 只认本体引用图片那一次：它写死的提示词就是这句英文。
-                    # 不加这道门，包着的那几秒里，同一台转述模型上的任何别的
-                    # 调用（表情管理器选图、检索词生成……）都会被顺手改成转述句，
-                    # 于是模型收到一句「描述图片」却没有图，只能反问要图。
-                    if isinstance(prompt, str) and prompt.strip().startswith(
-                        QUOTE_CAPTION_PROMPT
-                    ):
-                        kw["prompt"] = _base_prompt(prompt)
-                    return await real(*a, **kw)
-
-                provider.text_chat = text_chat_with_hint
-                setattr(provider, "_quote_vision_hooked", True)
-                # 记下原方法，事后显式放回去，不用删除属性的方式
-                wrapped.append((provider, real))
-            except Exception:  # noqa: BLE001
-                pass
-            return provider
-
+        token = _PENDING.set(configured)
         try:
-            # 原函数内部自己会去取 provider，所以这里把"取"这一步也包一层
-            real_get_by_id = getattr(plugin_context, "get_provider_by_id", None)
-            real_get_using = getattr(plugin_context, "get_using_provider_async", None)
-
-            if callable(real_get_by_id):
-                def get_by_id(pid):
-                    return _wrap_provider(real_get_by_id(pid))
-
-                plugin_context.get_provider_by_id = get_by_id
-
-            if callable(real_get_using):
-                async def get_using(umo):
-                    return _wrap_provider(await real_get_using(umo))
-
-                plugin_context.get_using_provider_async = get_using
-
             return await original(
                 event, req, img_cap_prov_id, plugin_context, *args, **kwargs
             )
         finally:
-            # 无论成败都把临时改动还回去，绝不能把本体那条路留下副作用
             try:
-                if callable(real_get_by_id):
-                    plugin_context.get_provider_by_id = real_get_by_id
-                if callable(real_get_using):
-                    plugin_context.get_using_provider_async = real_get_using
+                _PENDING.reset(token)
             except Exception:  # noqa: BLE001
-                pass
-            for provider, real in wrapped:
-                try:
-                    provider.text_chat = real
-                    if hasattr(provider, "_quote_vision_hooked"):
-                        try:
-                            delattr(provider, "_quote_vision_hooked")
-                        except Exception:  # noqa: BLE001
-                            setattr(provider, "_quote_vision_hooked", False)
-                except Exception:  # noqa: BLE001
-                    pass
+                _PENDING.set("")
 
     setattr(patched, "_quote_vision_wrapped", True)
     patched.__wrapped__ = original  # type: ignore[attr-defined]
@@ -178,6 +182,7 @@ def _install_patch() -> bool:
 def install(enabled: bool, plugin_ctx: Any = None) -> str:
     if plugin_ctx is not None:
         _clear_stale_hooks(plugin_ctx)
+        _repair_context(plugin_ctx)
     if not enabled:
         return _restore()
     if _STATE["installed"]:
