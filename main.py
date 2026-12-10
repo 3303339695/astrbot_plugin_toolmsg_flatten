@@ -707,7 +707,7 @@ def _install_send_patch() -> bool:
     PLUGIN_NAME,
     "3303339695",
     "在请求发出前动手术：搜索只掏摘要、会话历史交给助手模型整理、看不了图的模型借图片转述、请求体检、提示词来源追踪、抓包排障",
-    "5.7.1",
+    "5.7.2",
 )
 class ToolMessageFlattenPlugin(Star):
     """只在发请求那一刻动手：换掉工具回传，别的都不碰。"""
@@ -779,7 +779,8 @@ class ToolMessageFlattenPlugin(Star):
         # 引用消息里的图片转述走的是本体另一条路，单独接管
         try:
             quote_state = quote_vision.install(
-                _VISION_WANTED and _CAPTION_CONTEXT_CHARS > 0
+                _VISION_WANTED and _CAPTION_CONTEXT_CHARS > 0,
+                context,
             )
         except Exception as exc:  # noqa: BLE001
             quote_state = "没装上（%s）" % exc

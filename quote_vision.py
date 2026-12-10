@@ -17,10 +17,39 @@ from typing import Any
 
 from astrbot.api import logger
 
+# 本体处理"引用消息里的图"时，写死在代码里的那句提示词。
+# 临时包装只认这一句——它不会出现在别的调用里。
+QUOTE_CAPTION_PROMPT = "Please describe the image content."
+
 _STATE: dict[str, Any] = {
     "installed": False,
     "original": None,
 }
+
+
+def _clear_stale_hooks(plugin_ctx: Any) -> None:
+    """把上一次可能没还干净的临时包装摘掉。
+
+    包装是挂在 provider 实例上的；万一插件重载时正赶上它在用，
+    旧闭包就留在了那个实例上，之后所有调用都会被它改提示词。
+    实例上有这个标记的，直接把 text_chat 这一层摘掉，退回类上的实现。
+    """
+    try:
+        providers = list(plugin_ctx.get_all_providers())
+    except Exception:  # noqa: BLE001
+        return
+    for provider in providers:
+        try:
+            if not getattr(provider, "_quote_vision_hooked", False):
+                continue
+            provider.__dict__.pop("text_chat", None)
+            try:
+                delattr(provider, "_quote_vision_hooked")
+            except Exception:  # noqa: BLE001
+                setattr(provider, "_quote_vision_hooked", False)
+            logger.info("[引用图片语境] 摘掉一个上一次遗留的临时包装")
+        except Exception:  # noqa: BLE001
+            continue
 
 
 def _configured_prompt(plugin_ctx: Any, event: Any) -> str:
@@ -81,8 +110,13 @@ def _install_patch() -> bool:
 
                 async def text_chat_with_hint(*a, **kw):
                     prompt = kw.get("prompt")
-                    if isinstance(prompt, str) and prompt.strip():
-                        # 只把提示词接回配置；语境交给门口那道闸，别在这里拼第二遍
+                    # 只认本体引用图片那一次：它写死的提示词就是这句英文。
+                    # 不加这道门，包着的那几秒里，同一台转述模型上的任何别的
+                    # 调用（表情管理器选图、检索词生成……）都会被顺手改成转述句，
+                    # 于是模型收到一句「描述图片」却没有图，只能反问要图。
+                    if isinstance(prompt, str) and prompt.strip().startswith(
+                        QUOTE_CAPTION_PROMPT
+                    ):
                         kw["prompt"] = _base_prompt(prompt)
                     return await real(*a, **kw)
 
@@ -141,7 +175,9 @@ def _install_patch() -> bool:
     return True
 
 
-def install(enabled: bool) -> str:
+def install(enabled: bool, plugin_ctx: Any = None) -> str:
+    if plugin_ctx is not None:
+        _clear_stale_hooks(plugin_ctx)
     if not enabled:
         return _restore()
     if _STATE["installed"]:
