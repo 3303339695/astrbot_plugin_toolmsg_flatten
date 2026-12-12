@@ -1237,10 +1237,22 @@ def uninstall() -> bool:
         return False
     try:
         AsyncCompletions.create = original
-        return True
     except Exception as exc:  # noqa: BLE001
         logger.warning("[抓包] 摘下挂钩失败：%s", exc)
         return False
+
+    # 另一条接口也一起还回去
+    try:
+        from openai.resources.responses.responses import AsyncResponses
+
+        current_resp = AsyncResponses.__dict__.get("create")
+        if current_resp is not None and getattr(current_resp, _RESP_PATCH_FLAG, False):
+            original_resp = getattr(current_resp, "__wrapped__", None)
+            if original_resp is not None:
+                AsyncResponses.create = original_resp
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("[抓包] 摘 Responses 挂钩失败：%s", exc)
+    return True
 
 
 def _requester() -> dict[str, Any]:
@@ -1429,8 +1441,332 @@ def install(
             "install 成功：AsyncCompletions=%s create=%s 已挂上"
             % (id(AsyncCompletions), id(create))
         )
-        return True
     except Exception as exc:
         _status_note("install 失败：%r" % (exc,))
         logger.warning("[抓包] 安装失败：%s", exc)
+        return False
+
+    # 另一条接口：供应商源是 openai_responses 的那些
+    try:
+        _install_responses_patch()
+    except Exception as exc:  # noqa: BLE001
+        _status_note("Responses 挂钩异常：%r" % (exc,))
+    return True
+
+
+# ---------------------------------------------------------------- Responses 接口
+#
+# 核心有两种 OpenAI 接口：`chat.completions` 和 `responses`。
+# 供应商源配成 `openai_chat_completion` 的走前者，配成 `openai_responses` 的走后者。
+# 只挂前者的话，后者那些供应商的请求一发都拦不到——现象就是"抓包不更新"，
+# 换回 chat_completion 的供应商又好了。
+
+_RESP_PATCH_FLAG = "__toolmsg_flatten_trace_responses_patched__"
+
+
+def _resp_tool_names(tools: Any) -> list[str]:
+    names: list[str] = []
+    for tool in tools or []:
+        if isinstance(tool, dict) and tool.get("type") == "function":
+            name = str(tool.get("name") or "").strip()
+            if name:
+                names.append(name)
+        elif isinstance(tool, dict) and tool.get("function"):
+            name = str((tool.get("function") or {}).get("name") or "").strip()
+            if name:
+                names.append(name)
+    return names
+
+
+def _resp_part_text(content: Any) -> tuple[str, list[dict]]:
+    """把 Responses 的 content 归一成纯文本 + 页面认得的部件。"""
+    texts: list[str] = []
+    parts: list[dict] = []
+    if isinstance(content, str):
+        return content, [{"type": "text", "text": content}]
+    if isinstance(content, list):
+        for part in content:
+            if isinstance(part, str):
+                texts.append(part)
+                parts.append({"type": "text", "text": part})
+                continue
+            if not isinstance(part, dict):
+                continue
+            kind = part.get("type")
+            if kind in ("input_text", "output_text", "text"):
+                text = str(part.get("text") or "")
+                texts.append(text)
+                parts.append({"type": "text", "text": text})
+            elif kind in ("input_image", "image_url"):
+                url = part.get("image_url") or part.get("url") or ""
+                parts.append({"type": "image_url", "image_url": {"url": str(url)}})
+    return "".join(texts), parts
+
+
+def _resp_messages(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """把 Responses 的 instructions + input 翻成抓包页认识的 messages 形状。"""
+    messages: list[dict[str, Any]] = []
+    instructions = payload.get("instructions")
+    if isinstance(instructions, str) and instructions.strip():
+        messages.append({"role": "system", "content": instructions})
+
+    items = payload.get("input")
+    if isinstance(items, str):
+        messages.append({"role": "user", "content": items})
+        return messages
+    if not isinstance(items, list):
+        return messages
+
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("type")
+        if kind == "function_call_output":
+            messages.append({
+                "role": "tool",
+                "tool_call_id": str(item.get("call_id") or ""),
+                "content": str(item.get("output") or ""),
+            })
+        elif kind == "function_call":
+            messages.append({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": str(item.get("call_id") or item.get("id") or ""),
+                    "type": "function",
+                    "function": {
+                        "name": str(item.get("name") or ""),
+                        "arguments": str(item.get("arguments") or ""),
+                    },
+                }],
+            })
+        elif kind in (None, "message"):
+            text, parts = _resp_part_text(item.get("content"))
+            content: Any = text
+            if any(part.get("type") != "text" for part in parts):
+                content = parts
+            messages.append({"role": str(item.get("role") or "user"), "content": content})
+    return messages
+
+
+def _resp_usage(response: Any) -> dict:
+    """Responses 的用量字段名跟 chat 那边不一样，单独理一遍。"""
+    raw = getattr(response, "usage", None)
+    if raw is None:
+        return {}
+
+    def pick(source: Any, *names: str):
+        for name in names:
+            value = source.get(name) if isinstance(source, dict) else getattr(source, name, None)
+            if isinstance(value, int):
+                return value
+        return None
+
+    prompt = pick(raw, "input_tokens", "prompt_tokens")
+    completion = pick(raw, "output_tokens", "completion_tokens")
+    total = pick(raw, "total_tokens")
+    details = (
+        raw.get("input_tokens_details")
+        if isinstance(raw, dict)
+        else getattr(raw, "input_tokens_details", None)
+    )
+    cached = pick(details, "cached_tokens") if details is not None else None
+
+    usage: dict[str, Any] = {}
+    if prompt is not None:
+        usage["prompt_tokens"] = prompt
+    if completion is not None:
+        usage["completion_tokens"] = completion
+    if total is None and prompt is not None and completion is not None:
+        total = prompt + completion
+    if total is not None:
+        usage["total_tokens"] = total
+    if cached is not None:
+        usage["prompt_cache_hit_tokens"] = cached
+    return usage
+
+
+def _resp_result(response: Any) -> tuple[str, str, list[dict], dict]:
+    """从 Response 对象里掏出正文、模型、工具调用、用量。"""
+    texts: list[str] = []
+    calls: list[dict] = []
+    model = str(getattr(response, "model", "") or "")
+    for item in getattr(response, "output", None) or []:
+        kind = getattr(item, "type", None)
+        if kind == "message":
+            for part in getattr(item, "content", None) or []:
+                if getattr(part, "type", None) in ("output_text", "text"):
+                    texts.append(str(getattr(part, "text", "") or ""))
+        elif kind == "function_call":
+            calls.append({
+                "id": str(getattr(item, "call_id", "") or getattr(item, "id", "") or ""),
+                "type": "function",
+                "function": {
+                    "name": str(getattr(item, "name", "") or ""),
+                    "arguments": str(getattr(item, "arguments", "") or ""),
+                },
+            })
+    if not texts:
+        output_text = getattr(response, "output_text", None)
+        if isinstance(output_text, str):
+            texts.append(output_text)
+    try:
+        usage = _resp_usage(response) or extract_usage(response)
+    except Exception:  # noqa: BLE001
+        usage = {}
+    return "".join(texts), model, calls, usage
+
+
+class _ResponsesStream:
+    """旁听 Responses 的流：最后那个带 response 的事件就是收尾信号。"""
+
+    def __init__(self, stream: Any, snapshot: dict[str, Any]) -> None:
+        self._stream = stream
+        self._snapshot = snapshot
+        self._done = False
+        self._response = None
+
+    def __aiter__(self) -> "_ResponsesStream":
+        return self
+
+    async def __anext__(self) -> Any:
+        try:
+            event = await self._stream.__anext__()
+        except StopAsyncIteration:
+            self._finish()
+            raise
+        except BaseException as exc:
+            if not self._done:
+                self._done = True
+                _fail_record(self._snapshot, exc)
+            raise
+        response = getattr(event, "response", None)
+        if response is not None:
+            self._response = response
+        return event
+
+    def _finish(self) -> None:
+        if self._done:
+            return
+        self._done = True
+        try:
+            if self._response is not None:
+                text, model, calls, usage = _resp_result(self._response)
+                _finish_record(self._snapshot, text, model, calls, usage, "")
+            else:
+                _finish_record(self._snapshot, "", "", [], None, "")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[抓包] Responses 流落盘失败：%s", exc)
+
+    def close(self) -> None:
+        closer = getattr(self._stream, "close", None)
+        if callable(closer):
+            try:
+                closer()
+            except Exception:  # noqa: BLE001
+                pass
+        self._finish()
+
+
+def _install_responses_patch() -> bool:
+    """把 responses.create 也挂上；挂不上就记一行原因。"""
+    try:
+        from openai.resources.responses.responses import AsyncResponses
+    except Exception as exc:  # noqa: BLE001
+        _status_note("Responses 挂钩跳过：接口库没有 responses（%r）" % (exc,))
+        return False
+
+    original = AsyncResponses.__dict__.get("create")
+    if original is None:
+        _status_note("Responses 挂钩跳过：AsyncResponses 上没有 create")
+        return False
+    if getattr(original, _RESP_PATCH_FLAG, False):
+        original = getattr(original, "__wrapped__", original)
+
+    async def create(self, *args, **kwargs):
+        snapshot: dict[str, Any] = {}
+        if SETTINGS.enable:
+            try:
+                payload = dict(kwargs)
+                messages = _resp_messages(payload)
+                snapshot = {
+                    "id": uuid.uuid4().hex,
+                    "status": "pending",
+                    "time": datetime.now().isoformat(sep=" ", timespec="milliseconds"),
+                    "model": payload.get("model"),
+                    "stream": bool(kwargs.get("stream")),
+                    "system_prompt": str(payload.get("instructions") or ""),
+                    "messages": messages,
+                    "request_raw": {
+                        key: value
+                        for key, value in payload.items()
+                        if key != "extra_headers"
+                    },
+                    "tools": _resp_tool_names(payload.get("tools")),
+                    "tool_choice": payload.get("tool_choice"),
+                    "api": "responses",
+                }
+                try:
+                    snapshot["requester"] = _requester()
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("[抓包] 判断 Responses 请求来源失败：%s", exc)
+                if SETTINGS.check:
+                    try:
+                        from . import request_check
+
+                        snapshot["health"] = request_check.check(
+                            snapshot["system_prompt"], messages
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug("[请求体检] 跳过：%s", exc)
+                try:
+                    from . import prompt_source
+
+                    src = prompt_source.take()
+                    if src:
+                        snapshot["sources"] = src
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("[抓包] 取来源记录失败：%s", exc)
+                _write_dump(snapshot)
+            except Exception as exc:
+                logger.debug("[抓包] 读取 Responses 请求失败：%s", exc)
+
+        entry_id = str(snapshot.get("id") or "") if snapshot else ""
+        current_task = asyncio.current_task()
+        if entry_id and current_task is not None:
+            _LIVE[entry_id] = {
+                "task": current_task,
+                "start": time.monotonic(),
+                "model": snapshot.get("model") or "",
+            }
+
+        try:
+            result = await original(self, *args, **kwargs)
+        except BaseException as exc:
+            if snapshot:
+                _fail_record(snapshot, exc)
+            raise
+
+        if snapshot:
+            try:
+                if snapshot.get("stream") and hasattr(result, "__anext__"):
+                    result = _ResponsesStream(result, snapshot)
+                else:
+                    text, model, calls, usage = _resp_result(result)
+                    _finish_record(snapshot, text, model, calls, usage, "")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[抓包] Responses 落盘失败：%s", exc)
+
+        return result
+
+    setattr(create, _RESP_PATCH_FLAG, True)
+    create.__wrapped__ = original
+
+    try:
+        AsyncResponses.create = create
+        _status_note("install 成功：Responses 挂钩已挂上 create=%s" % id(create))
+        return True
+    except Exception as exc:  # noqa: BLE001
+        _status_note("Responses 挂钩失败：%r" % (exc,))
+        logger.warning("[抓包] Responses 安装失败：%s", exc)
         return False
