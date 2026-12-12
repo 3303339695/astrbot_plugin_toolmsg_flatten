@@ -107,6 +107,29 @@ _LOCK = threading.RLock()
 _SUBSCRIBERS: set[tuple[Any, Any]] = set()
 
 
+# 挂钩装上之后的第一次拦截，用来确认补丁真的在跑（只在状态文件里记一次）
+_FIRST_HIT = False
+
+
+def _status_note(message: str) -> None:
+    """把「挂钩装没装上」写进一个小文件。
+
+    运行日志有时候会整条断掉（轮转或别的原因），断掉以后就只剩"抓包不更新"
+    这一个现象，看不出原因。这一行不受日志系统影响，直接落盘。
+    """
+    try:
+        path = os.path.join(output_dir(), "trace_status.log")
+        if os.path.exists(path) and os.path.getsize(path) > 256 * 1024:
+            os.replace(path, path + ".1")
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(
+                "%s %s\n"
+                % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), message)
+            )
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def subscribe_changes() -> tuple[Any, Any]:
     subscriber = (asyncio.get_running_loop(), asyncio.Queue(maxsize=1))
     with _LOCK:
@@ -1265,6 +1288,10 @@ def install(
     check: bool = True,
 ) -> bool:
     """按设置决定是否安装抓包挂钩；返回是否装上了。"""
+    _status_note(
+        "install 开始：enable=%s check=%s max_chars=%s keep_days=%s"
+        % (bool(enabled), bool(check), int(max_chars or 0), int(keep_days or 30))
+    )
     SETTINGS.enable = bool(enabled)
     SETTINGS.check = bool(check)
     SETTINGS.max_chars = int(max_chars or 0)
@@ -1273,6 +1300,7 @@ def install(
     SETTINGS.keep_entries = max(0, int(keep_entries or 0))
     if not SETTINGS.enable:
         undone = uninstall()
+        _status_note("install 跳过：开关是关的，%s" % ("已摘钩" if undone else "摘不干净"))
         logger.info(
             "[抓包] 开关是关的：%s",
             "已把挂钩摘掉" if undone else "挂钩没摘干净，要重启本体",
@@ -1291,13 +1319,16 @@ def install(
     try:
         from openai.resources.chat.completions.completions import AsyncCompletions
     except Exception as exc:
+        _status_note("install 失败：找不到接口库 %r" % (exc,))
         logger.warning("[抓包] 找不到接口库，抓包不可用：%s", exc)
         return False
 
     original = AsyncCompletions.__dict__.get("create")
     if original is None:
+        _status_note("install 失败：AsyncCompletions 上没有 create")
         return False
     if getattr(original, _PATCH_FLAG, False):
+        _status_note("install：发现上一次的挂钩，先剥掉再装")
         original = getattr(original, "__wrapped__", original)
 
     async def create(self, *args, **kwargs):
@@ -1350,6 +1381,12 @@ def install(
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("[抓包] 取来源记录失败：%s", exc)
                 _write_dump(snapshot)
+                global _FIRST_HIT
+                if not _FIRST_HIT:
+                    _FIRST_HIT = True
+                    _status_note(
+                        "拦截到挂钩后的第一发请求：模型=%s" % (snapshot.get("model") or "?")
+                    )
             except Exception as exc:
                 logger.debug("[抓包] 读取请求失败：%s", exc)
 
@@ -1388,7 +1425,12 @@ def install(
 
     try:
         AsyncCompletions.create = create
+        _status_note(
+            "install 成功：AsyncCompletions=%s create=%s 已挂上"
+            % (id(AsyncCompletions), id(create))
+        )
         return True
     except Exception as exc:
+        _status_note("install 失败：%r" % (exc,))
         logger.warning("[抓包] 安装失败：%s", exc)
         return False
